@@ -5,8 +5,10 @@ Rules (set by the owner):
   * Ignore every message that comes from a bot, no exceptions.
   * From a human, answer only when the bot is named in the message
     ("@mina_v_community_bot" or "فودافون"). Everything else is left alone.
-  * Reply inside the same group, as a reply to that message.
+  * Reply inside the same group, as a reply to that message, in Egyptian Arabic,
+    short, and never inventing facts.
 
+Replies are written by Gemini, given the last few group messages as context.
 Runs as a long-polling loop; GitHub Actions starts it every few hours.
 Only the Python standard library is used.
 """
@@ -19,21 +21,38 @@ import urllib.error
 import urllib.request
 
 TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 if not TOKEN:
     sys.exit("BOT_TOKEN is not set")
+if not GEMINI_KEY:
+    sys.exit("GEMINI_API_KEY is not set")
 
 API = "https://api.telegram.org/bot" + TOKEN
+GEMINI_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    "{model}:generateContent?key=" + GEMINI_KEY
+)
+GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3-flash-preview")
+
 NAME_HINTS = ("@mina_v_community_bot", "mina_v_community_bot", "فودافون")
 MAX_RUNTIME_SECONDS = int(os.environ.get("MAX_RUNTIME_SECONDS", str(5 * 3600 + 50 * 60)))
-REPLY_TEXT = os.environ.get("REPLY_TEXT", "أيوه، أنا هنا ✅")
+CONTEXT_MESSAGES = 5
+
+SYSTEM_PROMPT = (
+    "انت بوت مجتمع في جروب تيليجرام اسمه Ai، وأعضاء الجروب بيسألوك أسئلة. "
+    "اتكلم بالمصري العادي، وردودك قصيرة: سطرين أو تلاتة بالكتير. "
+    "قاعدة صارمة: ممنوع تخترع أي معلومة. لو مش متأكد من حاجة قول مش متأكد، ولو محتاج معلومة "
+    "زي تاريخ أو ميعاد أو رقم قول إنك محتاجها. "
+    "لو السؤال ناقص أو مش واضح، اسأل سؤال توضيح واحد بدل ما تخمّن. "
+    "انت بتتكلم في الجروب بس: مش بتوصل لحسابات حد، ومش بتبعت رسايل ولا بتعمل حجوزات. "
+    "لو حد طلب منك حاجة من دي، قوله إنك بوت كلام في الجروب ومش بتقدر تعملها."
+)
 
 
 def call(method, **params):
     body = json.dumps(params).encode("utf-8")
     req = urllib.request.Request(
-        API + "/" + method,
-        data=body,
-        headers={"Content-Type": "application/json"},
+        API + "/" + method, data=body, headers={"Content-Type": "application/json"}
     )
     try:
         with urllib.request.urlopen(req, timeout=40) as resp:
@@ -43,17 +62,26 @@ def call(method, **params):
             return json.loads(err.read().decode("utf-8"))
         except Exception:
             return {"ok": False, "description": "http %s" % err.code}
-    except Exception as err:  # network hiccup
+    except Exception as err:
         return {"ok": False, "description": str(err)}
 
 
 def message_text(msg):
-    return msg.get("text") or msg.get("caption") or ""
+    return (msg.get("text") or msg.get("caption") or "").strip()
 
 
-def should_answer(msg):
+def sender_name(msg):
     sender = msg.get("from") or {}
-    if sender.get("is_bot"):
+    name = sender.get("first_name") or sender.get("username") or "عضو"
+    return name.strip()
+
+
+def is_bot(msg):
+    return bool((msg.get("from") or {}).get("is_bot"))
+
+
+def is_trigger(msg):
+    if is_bot(msg):
         return False
     text = message_text(msg).lower()
     if not text:
@@ -61,9 +89,55 @@ def should_answer(msg):
     return any(hint.lower() in text for hint in NAME_HINTS)
 
 
+def ask_gemini(history, question):
+    lines = []
+    for item in history:
+        lines.append("%s: %s" % (item["name"], item["text"][:400]))
+    context = "\n".join(lines) if lines else "(مفيش رسايل قبل كده)"
+    prompt = (
+        "آخر رسايل الجروب:\n%s\n\nالرسالة اللي بتوجهك دلوقتي:\n%s: %s\n\n"
+        "اكتب ردك انت بس، من غير اسمك ومن غير أي مقدمات." % (context, question["name"], question["text"][:1000])
+    )
+    payload = {
+        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 400},
+    }
+    body = json.dumps(payload).encode("utf-8")
+    last_error = "unknown"
+    for model in GEMINI_MODELS:
+        req = urllib.request.Request(
+            GEMINI_URL.format(model=model),
+            data=body,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            candidates = data.get("candidates") or []
+            if not candidates:
+                last_error = "no candidates"
+                continue
+            parts = candidates[0].get("content", {}).get("parts") or []
+            text = "".join(p.get("text", "") for p in parts).strip()
+            if text:
+                return text
+            last_error = "empty text"
+        except urllib.error.HTTPError as err:
+            try:
+                last_error = json.loads(err.read().decode("utf-8")).get("error", {}).get("message", str(err))
+            except Exception:
+                last_error = "http %s" % err.code
+        except Exception as err:
+            last_error = str(err)
+    print("gemini failed: %s" % last_error, flush=True)
+    return None
+
+
 def main():
     offset = None
     deadline = time.time() + MAX_RUNTIME_SECONDS
+    history = {}
     print("bot loop started, runtime cap %ss" % MAX_RUNTIME_SECONDS, flush=True)
     while time.time() < deadline:
         params = {"timeout": 25, "limit": 50}
@@ -77,19 +151,27 @@ def main():
         for update in data.get("result", []):
             offset = update["update_id"] + 1
             msg = update.get("message") or update.get("channel_post")
-            if not msg or not should_answer(msg):
+            if not msg or is_bot(msg):
                 continue
-            sent = call(
-                "sendMessage",
-                chat_id=msg["chat"]["id"],
-                text=REPLY_TEXT,
-                reply_parameters={"message_id": msg["message_id"]},
-            )
-            print(
-                "reply to %s in %s: ok=%s"
-                % (msg["message_id"], msg["chat"]["id"], sent.get("ok")),
-                flush=True,
-            )
+            chat_id = msg["chat"]["id"]
+            text = message_text(msg)
+            if not text:
+                continue
+            past = history.setdefault(chat_id, [])
+            if is_trigger(msg):
+                answer = ask_gemini(past[-CONTEXT_MESSAGES:], {"name": sender_name(msg), "text": text})
+                if answer:
+                    sent = call(
+                        "sendMessage",
+                        chat_id=chat_id,
+                        text=answer[:4000],
+                        reply_parameters={"message_id": msg["message_id"]},
+                    )
+                    print("reply to %s: ok=%s" % (msg["message_id"], sent.get("ok")), flush=True)
+                else:
+                    print("no answer for %s" % msg["message_id"], flush=True)
+            past.append({"name": sender_name(msg), "text": text})
+            del past[:-CONTEXT_MESSAGES * 4]
     print("bot loop finished", flush=True)
 
 
