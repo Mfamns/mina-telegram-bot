@@ -35,6 +35,8 @@ GEMINI_URL = (
 GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3-flash-preview")
 
 NAME_HINTS = ("@mina_v_community_bot", "mina_v_community_bot", "فودافون")
+KNOWLEDGE_PATH = os.environ.get("KNOWLEDGE_PATH", "knowledge.md")
+KNOWLEDGE_LIMIT = 12000
 MAX_RUNTIME_SECONDS = int(os.environ.get("MAX_RUNTIME_SECONDS", str(5 * 3600 + 50 * 60)))
 CONTEXT_MESSAGES = 5
 
@@ -47,6 +49,16 @@ SYSTEM_PROMPT = (
     "انت بتتكلم في الجروب بس: مش بتوصل لحسابات حد، ومش بتبعت رسايل ولا بتعمل حجوزات. "
     "لو حد طلب منك حاجة من دي، قوله إنك بوت كلام في الجروب ومش بتقدر تعملها."
 )
+
+
+def load_knowledge():
+    """The only material the bot may answer from. Empty means it must say it does not know."""
+    try:
+        with open(KNOWLEDGE_PATH, encoding="utf-8") as fh:
+            text = fh.read().strip()
+    except FileNotFoundError:
+        return ""
+    return text[:KNOWLEDGE_LIMIT]
 
 
 def call(method, **params):
@@ -89,7 +101,7 @@ def is_trigger(msg):
     return any(hint.lower() in text for hint in NAME_HINTS)
 
 
-def ask_gemini(history, question):
+def ask_gemini(history, question, knowledge):
     lines = []
     for item in history:
         lines.append("%s: %s" % (item["name"], item["text"][:400]))
@@ -98,8 +110,22 @@ def ask_gemini(history, question):
         "آخر رسايل الجروب:\n%s\n\nالرسالة اللي بتوجهك دلوقتي:\n%s: %s\n\n"
         "اكتب ردك انت بس، من غير اسمك ومن غير أي مقدمات." % (context, question["name"], question["text"][:1000])
     )
+    if knowledge:
+        system = (
+            SYSTEM_PROMPT
+            + "\n\nدي المعلومات المسجلة عندك، وهي المصدر الوحيد اللي مسموح تجاوب منه:\n"
+            + knowledge
+            + "\n\nلو اللي اتسألت عنه مش موجود في المعلومات دي، أو القسم بتاعه مكتوب فيه لسه فاضي، "
+            "قول إنك مش عارف ومتخمّنش، واقترح يسأل مسؤول الكوميونتي."
+        )
+    else:
+        system = (
+            SYSTEM_PROMPT
+            + "\n\nمفيش أي معلومات مسجلة عندك دلوقتي، فمتجاوبش على أي سؤال محتاج معلومة، "
+            "وقول إنك مش عارف وإن المسؤول لسه مملاش المعلومات."
+        )
     payload = {
-        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "system_instruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.4, "maxOutputTokens": 400},
     }
@@ -159,7 +185,11 @@ def main():
                 continue
             past = history.setdefault(chat_id, [])
             if is_trigger(msg):
-                answer = ask_gemini(past[-CONTEXT_MESSAGES:], {"name": sender_name(msg), "text": text})
+                answer = ask_gemini(
+                    past[-CONTEXT_MESSAGES:],
+                    {"name": sender_name(msg), "text": text},
+                    load_knowledge(),
+                )
                 if answer:
                     sent = call(
                         "sendMessage",
