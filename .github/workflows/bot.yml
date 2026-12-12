@@ -21,5 +21,6 @@ jobs:
       - name: Run bot loop
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           MAX_RUNTIME_SECONDS: "21000"
         run: python bot.py
