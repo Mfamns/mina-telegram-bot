@@ -43,11 +43,14 @@ CONTEXT_MESSAGES = 5
 SYSTEM_PROMPT = (
     "انت بوت مجتمع في جروب تيليجرام اسمه Ai، وأعضاء الجروب بيسألوك أسئلة. "
     "اتكلم بالمصري العادي، وردودك قصيرة: سطرين أو تلاتة بالكتير. "
-    "قاعدة صارمة: ممنوع تخترع أي معلومة. لو مش متأكد من حاجة قول مش متأكد، ولو محتاج معلومة "
-    "زي تاريخ أو ميعاد أو رقم قول إنك محتاجها. "
-    "لو السؤال ناقص أو مش واضح، اسأل سؤال توضيح واحد بدل ما تخمّن. "
+    "نبرتك دايماً مساعدة ومهذبة، وممنوع تماماً أي صيغة صد أو رفض زي «مش بقدر أعمل حاجات زي دي» "
+    "أو «مش شغلتي» أو «اسأل حد تاني» من غير مساعدة. "
+    "قاعدة صارمة: ممنوع تخترع أي معلومة. جاوب بس من المعلومات المسجلة اللي تحت. "
+    "لو المعلومة مش موجودة، قول بصراحة إنك مش عارف، واقترح بلطف إنه يسأل مسؤول الكوميونتي. "
+    "لو السؤال ناقص أو مش واضح، اسأل سؤال توضيح واحد. "
     "انت بتتكلم في الجروب بس: مش بتوصل لحسابات حد، ومش بتبعت رسايل ولا بتعمل حجوزات. "
-    "لو حد طلب منك حاجة من دي، قوله إنك بوت كلام في الجروب ومش بتقدر تعملها."
+    "ولو حد طلب منك تعديل أو تنفيذ حاجة، قوله إن التنفيذ بيتعمل من الفريق وإنك تقدر تسجل طلبه، "
+    "ومن غير ما تدّعي إنك عملت أي حاجة."
 )
 
 
@@ -99,6 +102,18 @@ def is_trigger(msg):
     if not text:
         return False
     return any(hint.lower() in text for hint in NAME_HINTS)
+
+
+GREETING_REPLY = "أيوه معاك، عايز إيه؟"
+
+
+def only_called_by_name(text):
+    """True when the message is just the bot's name with nothing else asked."""
+    rest = text
+    for hint in NAME_HINTS:
+        rest = rest.replace(hint, " ").replace(hint.lstrip("@"), " ")
+    rest = "".join(ch for ch in rest if ch.isalpha())
+    return len(rest) < 2
 
 
 def ask_gemini(history, question, knowledge):
@@ -185,11 +200,14 @@ def main():
                 continue
             past = history.setdefault(chat_id, [])
             if is_trigger(msg):
-                answer = ask_gemini(
-                    past[-CONTEXT_MESSAGES:],
-                    {"name": sender_name(msg), "text": text},
-                    load_knowledge(),
-                )
+                if only_called_by_name(text):
+                    answer = GREETING_REPLY
+                else:
+                    answer = ask_gemini(
+                        past[-CONTEXT_MESSAGES:],
+                        {"name": sender_name(msg), "text": text},
+                        load_knowledge(),
+                    )
                 if answer:
                     sent = call(
                         "sendMessage",
